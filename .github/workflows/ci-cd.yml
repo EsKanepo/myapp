@@ -1,4 +1,4 @@
-name: CI Pipeline
+name: ci-cd
 
 on:
   push:
@@ -6,32 +6,80 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  LOCAL_IMAGE: localhost/myapp:${{ github.sha }}
+  REMOTE_IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME }}/myapp
+
+permissions:
+  contents: read
+
 jobs:
-  test:
+  ci:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt pytest
-
-      - name: Run tests
-        run: pytest
-
-      - name: Build container
-        run: docker build -f Containerfile -t myapp:dev .
-
-      - name: Smoke test
+      - name: Unit test
         run: |
-          docker run -d -p 8080:8080 --name myapp-test myapp:dev
+          pip install -r requirements.txt pytest
+          pytest
+
+      - name: Build image dengan Podman
+        run: podman build -t $LOCAL_IMAGE .
+
+      - name: Smoke test container
+        run: |
+          podman run -d --name smoke -p 8080:8080 $LOCAL_IMAGE
           sleep 3
-          curl http://localhost:8080/health
-          docker stop myapp-test
-          docker rm myapp-test
+          curl -f http://localhost:8080/health
+          podman rm -f smoke
+
+      - name: Simpan image sebagai arsip
+        run: podman save -o image.tar $LOCAL_IMAGE
+
+      - name: Scan kerentanan (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          input: image.tar
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Upload image sebagai artifact
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  delivery:
+    needs: ci
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download image hasil CI
+        uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - name: Load image
+        run: podman load -i image.tar
+
+      - name: Login ke Docker Hub
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | podman login docker.io \
+            -u ${{ vars.DOCKERHUB_USERNAME }} --password-stdin
+
+      - name: Beri tag dan push
+        run: |
+          podman tag $LOCAL_IMAGE $REMOTE_IMAGE:${{ github.sha }}
+          podman tag $LOCAL_IMAGE $REMOTE_IMAGE:latest
+          podman push $REMOTE_IMAGE:${{ github.sha }}
+          podman push $REMOTE_IMAGE:latest
