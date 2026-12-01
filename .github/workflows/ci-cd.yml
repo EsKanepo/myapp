@@ -26,11 +26,11 @@ jobs:
         run: pytest
 
       - name: Build container
-        run: docker build -t myapp:dev .
+        run: docker build -f Containerfile -t myapp:dev .
 
       - name: Smoke test
         run: |
-          docker run -d -p 8080:5000 --name myapp-test myapp:dev
+          docker run -d -p 8080:8080 --name myapp-test myapp:dev
           sleep 3
           curl http://localhost:8080/health
           docker stop myapp-test
